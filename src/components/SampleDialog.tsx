@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -16,6 +16,7 @@ import {
   ToggleButton,
   ToggleButtonGroup,
   Alert,
+  CircularProgress,
 } from '@mui/material';
 import { SoilSample, RecordMode } from '../types';
 import {
@@ -33,6 +34,16 @@ import { setDisturbance, disturbedTestConflicts, isPermQuickConflict, isQuickShe
 import AddIcon from '@mui/icons-material/Add';
 import CheckIcon from '@mui/icons-material/Check';
 import CloseIcon from '@mui/icons-material/Close';
+import PhotoCameraIcon from '@mui/icons-material/PhotoCamera';
+import { RADIUS } from '../theme';
+import {
+  compressPhoto,
+  deleteSamplePhoto,
+  getSamplePhoto,
+  photoFileName,
+  saveSamplePhoto,
+  type PhotoEntry,
+} from '../photoStore';
 
 /** 从土样卡片信息格点击进入时，需要自动滚动/聚焦的目标字段 */
 export type SampleFocusField = 'il' | 'ip' | 'disturbance' | 'siltySand';
@@ -57,6 +68,10 @@ interface Props {
   title?: string;
   /** 记录级试验列（固结/剪切两列显示名可覆盖，见 constants.recordTestColumns） */
   testColumns?: TestColumn[];
+  /** 工程编号：用于照片文件名「工程号_土号.jpg」；缺省视为空（文件名只留土号） */
+  projectCode?: string;
+  /** 当前土样是否尚未保存进 records（新建/插入）：取消时要清理本次拍的照片，避免孤儿照片 */
+  isNewSample?: boolean;
 }
 
 /** 单条土样录入对话框：覆盖全部字段，含仅 App 内显示的 IL / Ip */
@@ -72,6 +87,8 @@ export default function SampleDialog({
   autoFocusField,
   title = '土样录入',
   testColumns,
+  projectCode = '',
+  isNewSample = false,
 }: Props) {
   const [sample, setSample] = useState<SoilSample>(initial ?? ({} as SoilSample));
 
@@ -91,6 +108,161 @@ export default function SampleDialog({
   const [newItemName, setNewItemName] = useState('');
   const [adding, setAdding] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+
+  // ---------- 土样照片留档（IndexedDB，一条土样一张） ----------
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  /** 本次打开期间是否拍过照（仅新建土样取消时需要回滚） */
+  const photoTakenThisOpen = useRef(false);
+  const wasOpen = useRef(false);
+  /** 打开那一刻的 isNewSample：关闭时 App 可能已把 prop 复位，不能用当时的值判断 */
+  const newSampleOnOpen = useRef(false);
+  const [photoEntry, setPhotoEntry] = useState<PhotoEntry | null>(null);
+  const [photoUrl, setPhotoUrl] = useState('');
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [confirmDeletePhoto, setConfirmDeletePhoto] = useState(false);
+  const [confirmReplacePhoto, setConfirmReplacePhoto] = useState(false);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoMsg, setPhotoMsg] = useState<{ msg: string; sev: 'success' | 'warning' }>({
+    msg: '',
+    sev: 'warning',
+  });
+
+  /** 打开录入框时读取已关联照片；IndexedDB 不可用只提示，不影响录入 */
+  useEffect(() => {
+    if (!open || !initial?.id) {
+      setPhotoEntry(null);
+      return;
+    }
+    setPhotoEntry(null);
+    setPhotoMsg({ msg: '', sev: 'warning' });
+    photoTakenThisOpen.current = false;
+    let disposed = false;
+    void getSamplePhoto(initial.id)
+      .then((entry) => {
+        if (!disposed) setPhotoEntry(entry);
+      })
+      .catch(() => {
+        if (!disposed) setPhotoMsg({ msg: '当前浏览器无法读取照片', sev: 'warning' });
+      });
+    return () => {
+      disposed = true;
+    };
+    // 只按 id 读取，土号/工程号变化不重读（照片键是 sample.id）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initial?.id]);
+
+  /** blob URL 随照片更换而回收，避免重复拍照造成内存泄漏 */
+  useEffect(() => {
+    if (!photoEntry) {
+      setPhotoUrl('');
+      return;
+    }
+    const url = URL.createObjectURL(photoEntry.blob);
+    setPhotoUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [photoEntry]);
+
+  /** 关闭录入框时同时收起照片相关的嵌套对话框 */
+  useEffect(() => {
+    if (!open) {
+      setViewerOpen(false);
+      setConfirmDeletePhoto(false);
+      setConfirmReplacePhoto(false);
+    }
+  }, [open]);
+
+  /** 关闭时回滚新建土样本次拍的照片：覆盖安卓硬件返回键等不经过 handleCancel 的路径 */
+  useEffect(() => {
+    if (open) {
+      wasOpen.current = true;
+      newSampleOnOpen.current = isNewSample;
+      return;
+    }
+    if (!wasOpen.current) return;
+    wasOpen.current = false;
+    if (newSampleOnOpen.current && photoTakenThisOpen.current && sample.id) {
+      photoTakenThisOpen.current = false;
+      void deleteSamplePhoto(sample.id).catch(() => undefined);
+    }
+  }, [open, isNewSample, sample.id]);
+
+  /** 取消录入：新建土样若本次拍过照，先清理照片再关闭；失败不阻断关闭 */
+  const handleCancel = async () => {
+    if (isNewSample && photoTakenThisOpen.current && sample.id) {
+      photoTakenThisOpen.current = false;
+      try {
+        await deleteSamplePhoto(sample.id);
+      } catch {
+        // 照片清理失败不阻断用户关闭录入框
+      }
+    }
+    onClose();
+  };
+
+  /** 相机按钮：无照片直接拍照；有照片打开查看框（避免一点就覆盖） */
+  const handleCameraClick = () => {
+    if (photoEntry) setViewerOpen(true);
+    else fileInputRef.current?.click();
+  };
+
+  /** 拍照/选图完成：压缩 → 存库 → 更新本地状态；取消选择（无文件）不报错 */
+  const handlePhotoChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.target;
+    const file = input.files?.[0] ?? null;
+    input.value = '';
+    if (!file) return;
+    if (!sample.id) {
+      setPhotoMsg({ msg: '土样尚未初始化，暂时无法保存照片', sev: 'warning' });
+      return;
+    }
+    setPhotoBusy(true);
+    setPhotoMsg({ msg: '', sev: 'warning' });
+    try {
+      const blob = await compressPhoto(file);
+      const name = photoFileName(projectCode, sample.soilNumber ?? '');
+      await saveSamplePhoto(sample.id, name, blob);
+      photoTakenThisOpen.current = true;
+      setPhotoEntry({ name, blob, createdAt: Date.now() });
+      setViewerOpen(false);
+      setPhotoMsg({ msg: '照片已留档', sev: 'success' });
+    } catch (e: any) {
+      setPhotoMsg({
+        msg: '当前浏览器无法保存照片：' + (e?.message ?? String(e)),
+        sev: 'warning',
+      });
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  /** 查看框里确认删除：二次确认后才真正删库 */
+  const handleDeletePhoto = async () => {
+    if (!sample.id) return;
+    setPhotoBusy(true);
+    try {
+      await deleteSamplePhoto(sample.id);
+      photoTakenThisOpen.current = false;
+      setPhotoEntry(null);
+      setViewerOpen(false);
+      setConfirmDeletePhoto(false);
+      setPhotoMsg({ msg: '照片已删除', sev: 'success' });
+    } catch (e: any) {
+      setPhotoMsg({
+        msg: '照片删除失败：' + (e?.message ?? String(e)),
+        sev: 'warning',
+      });
+      setConfirmDeletePhoto(false);
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  /** 重新拍照：二次确认后触发文件选择（覆盖当前照片） */
+  const handleConfirmReplace = () => {
+    setConfirmReplacePhoto(false);
+    setViewerOpen(false);
+    fileInputRef.current?.click();
+  };
 
   /** 内联提交新增自定义试验项目（空值则忽略；onAddCustomTestItem 内部已 trim 去重） */
   const submitNewItem = () => {
@@ -162,20 +334,85 @@ export default function SampleDialog({
   const set = (key: keyof SoilSample, v: string | string[]) =>
     setSample((prev) => ({ ...prev, [key]: v }));
 
-  const handleSave = () => onSave(sample);
+  const handleSave = () => {
+    // 保存成功路径：照片随土样落进记录，关闭时不能再按「新建取消」回滚
+    photoTakenThisOpen.current = false;
+    onSave(sample);
+  };
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
+    <>
+    <Dialog open={open} onClose={() => void handleCancel()} fullWidth maxWidth="sm">
       <DialogTitle>{title}</DialogTitle>
       <DialogContent dividers>
         <Stack spacing={0}>
-          <TextField
-            label="土号"
-            fullWidth
-            margin="normal"
-            value={sample.soilNumber ?? ''}
-            onChange={(e) => set('soilNumber', e.target.value)}
-          />
+          {/* 土号 + 留档相机：并排且用 flex + minWidth:0，窄屏不会把控件挤出屏外；
+              相机触摸目标固定 40×40（含内边距），比默认 size="small" 更适合手机防误触 */}
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+            <TextField
+              label="土号"
+              fullWidth
+              margin="normal"
+              value={sample.soilNumber ?? ''}
+              onChange={(e) => set('soilNumber', e.target.value)}
+              sx={{ flex: 1, minWidth: 0 }}
+            />
+            <Box sx={{ position: 'relative', flexShrink: 0 }}>
+              <IconButton
+                aria-label="土样照片"
+                onClick={handleCameraClick}
+                disabled={photoBusy}
+                sx={{
+                  p: 1,
+                  width: 40,
+                  height: 40,
+                  border: '1px solid',
+                  borderColor: photoEntry ? 'primary.main' : 'divider',
+                  bgcolor: photoEntry ? 'action.selected' : 'background.paper',
+                  color: photoEntry ? 'primary.main' : 'text.secondary',
+                  borderRadius: RADIUS.tile,
+                }}
+              >
+                {photoBusy ? (
+                  <CircularProgress size={20} color="inherit" />
+                ) : (
+                  <PhotoCameraIcon sx={{ fontSize: 20 }} />
+                )}
+              </IconButton>
+              {photoEntry && (
+                <Box
+                  aria-hidden="true"
+                  sx={{
+                    position: 'absolute',
+                    top: 3,
+                    right: 3,
+                    width: 7,
+                    height: 7,
+                    borderRadius: '50%',
+                    bgcolor: 'primary.main',
+                    border: '1px solid',
+                    borderColor: 'background.paper',
+                    pointerEvents: 'none',
+                  }}
+                />
+              )}
+            </Box>
+            {/* 隐藏的文件输入：手机上 capture=environment 直接调相机，PC 上弹文件选择 */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              aria-label="拍摄或选择土样照片"
+              style={{ display: 'none' }}
+              onChange={(e) => void handlePhotoChange(e)}
+            />
+          </Box>
+          {photoMsg.msg && (
+            <Alert severity={photoMsg.sev} sx={{ mt: 0.5 }} onClose={() => setPhotoMsg({ msg: '', sev: 'warning' })}>
+              {photoMsg.msg}
+            </Alert>
+          )}
           <TextField
             label="野外记录"
             fullWidth
@@ -471,11 +708,90 @@ export default function SampleDialog({
         </Stack>
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose}>取消</Button>
+        <Button onClick={() => void handleCancel()}>取消</Button>
         <Button variant="contained" onClick={handleSave}>
           保存
         </Button>
       </DialogActions>
     </Dialog>
+
+    {/* 有照片时点相机直接打开查看框：大图 + 文件名 + 删除/重新拍照 */}
+    <Dialog
+      open={viewerOpen && open}
+      onClose={() => setViewerOpen(false)}
+      maxWidth="sm"
+      fullWidth
+    >
+      <DialogTitle>土样照片</DialogTitle>
+      <DialogContent sx={{ textAlign: 'center' }}>
+        {photoUrl ? (
+          <Box
+            component="img"
+            src={photoUrl}
+            alt={photoEntry?.name ?? '土样照片'}
+            sx={{
+              maxWidth: '100%',
+              maxHeight: '60vh',
+              objectFit: 'contain',
+              borderRadius: RADIUS.tile,
+            }}
+          />
+        ) : (
+          <Typography variant="body2" color="text.secondary">
+            照片暂不可用
+          </Typography>
+        )}
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>
+          {photoEntry?.name ?? ''}
+        </Typography>
+        <Typography variant="caption" color="text.secondary" display="block">
+          照片仅保存在本机浏览器内部，清理浏览器数据会一并丢失。
+        </Typography>
+      </DialogContent>
+      <DialogActions sx={{ flexWrap: 'wrap', gap: 0.5 }}>
+        <Button color="error" onClick={() => setConfirmDeletePhoto(true)}>
+          删除照片
+        </Button>
+        <Button variant="contained" onClick={() => setConfirmReplacePhoto(true)}>
+          重新拍照
+        </Button>
+        <Button onClick={() => setViewerOpen(false)}>关闭</Button>
+      </DialogActions>
+    </Dialog>
+
+    {/* 删除照片二次确认：避免查看框里一点就没 */}
+    <Dialog
+      open={confirmDeletePhoto && open}
+      onClose={() => setConfirmDeletePhoto(false)}
+      maxWidth="xs"
+      fullWidth
+    >
+      <DialogTitle>删除照片</DialogTitle>
+      <DialogContent>确定删除这张留档照片吗？此操作不可撤销。</DialogContent>
+      <DialogActions>
+        <Button onClick={() => setConfirmDeletePhoto(false)}>取消</Button>
+        <Button color="error" disabled={photoBusy} onClick={() => void handleDeletePhoto()}>
+          删除
+        </Button>
+      </DialogActions>
+    </Dialog>
+
+    {/* 再拍覆盖二次确认：一条土样只留一张照片 */}
+    <Dialog
+      open={confirmReplacePhoto && open}
+      onClose={() => setConfirmReplacePhoto(false)}
+      maxWidth="xs"
+      fullWidth
+    >
+      <DialogTitle>重新拍照</DialogTitle>
+      <DialogContent>重新拍照会覆盖当前留档照片，确定继续吗？</DialogContent>
+      <DialogActions>
+        <Button onClick={() => setConfirmReplacePhoto(false)}>取消</Button>
+        <Button variant="contained" onClick={handleConfirmReplace}>
+          重新拍照
+        </Button>
+      </DialogActions>
+    </Dialog>
+    </>
   );
 }

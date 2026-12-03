@@ -16,6 +16,7 @@ import {
   DialogActions,
   TextField,
   Snackbar,
+  FormControlLabel,
   Alert,
   Chip,
   Divider,
@@ -94,6 +95,7 @@ import { exportRecordsXlsx } from './xlsxExport';
 import { exportRecordsDocx } from './docxExport';
 import { RADIUS } from './theme';
 import { exportRecordsPdf } from './pdfExport';
+import { deleteSamplePhotos, listSamplePhotoIds } from './photoStore';
 import EngineeringInfoForm from './components/EngineeringInfoForm';
 import SampleDialog from './components/SampleDialog';
 import type { SampleFocusField } from './components/SampleDialog';
@@ -139,6 +141,8 @@ export default function App() {
   // 土样编辑对话框
   const [sampleDialogOpen, setSampleDialogOpen] = useState(false);
   const [editingSample, setEditingSample] = useState<SoilSample | null>(null);
+  /** 本次打开录入框的是新建/插入土样吗（取消时需在 SampleDialog 里回滚本次照片） */
+  const [editingSampleIsNew, setEditingSampleIsNew] = useState(false);
   const [sampleIndex, setSampleIndex] = useState<number>(-1); // -1 表示新增
   const [sampleFocusField, setSampleFocusField] = useState<SampleFocusField | undefined>(undefined);
   // 插入土样的位置（null=非插入；>=0=在该索引前插入，保存时按孔号重排编号）
@@ -148,11 +152,20 @@ export default function App() {
   const [batchCheckOpen, setBatchCheckOpen] = useState(false);
 
   // 提示与删除确认
-  const [snack, setSnack] = useState<{ msg: string; sev: 'success' | 'error' | 'info' }>({
+  const [snack, setSnack] = useState<{
+    msg: string;
+    sev: 'success' | 'error' | 'info' | 'warning';
+  }>({
     msg: '',
     sev: 'info',
   });
   const [deleteRecord, setDeleteRecord] = useState<SoilRecord | null>(null);
+  // 删除确认框里的「同步删除留档照片」统计与勾选状态
+  const [deletePhotoCount, setDeletePhotoCount] = useState(0);
+  const [deleteWithPhotos, setDeleteWithPhotos] = useState(true);
+  const [batchPhotoCount, setBatchPhotoCount] = useState(0);
+  const [batchWithPhotos, setBatchWithPhotos] = useState(true);
+  const [batchPhotoIds, setBatchPhotoIds] = useState<string[]>([]);
 
   // 批量添加土样：数量输入与处理（允许留空，点击添加时再兜底为 1）
   const [batchCount, setBatchCount] = useState<string>('8');
@@ -325,6 +338,7 @@ export default function App() {
       if (sampleDialogOpen) {
         setSampleDialogOpen(false);
         setInsertIndex(null);
+        setEditingSampleIsNew(false);
         return;
       }
       if (batchCheckOpen) {
@@ -375,6 +389,7 @@ export default function App() {
     const seq = nextSeq(editing.samples);
     const defNumber = hole ? `${hole}-${seq}` : `-${seq}`;
     setEditingSample(newSample(seq, defNumber));
+    setEditingSampleIsNew(true);
     setSampleIndex(-1);
     setInsertIndex(null);
     setSampleFocusField(undefined);
@@ -384,6 +399,7 @@ export default function App() {
   const openEditSample = (idx: number, focus?: SampleFocusField) => {
     if (!editing) return;
     setEditingSample({ ...editing.samples[idx] });
+    setEditingSampleIsNew(false);
     setSampleIndex(idx);
     setInsertIndex(null);
     setSampleFocusField(focus);
@@ -396,6 +412,7 @@ export default function App() {
     const hole = (editing.engineering.holeCode ?? '').trim();
     const defNumber = hole ? `${hole}-${idx + 1}` : `-${idx + 1}`;
     setEditingSample(newSample(idx + 1, defNumber));
+    setEditingSampleIsNew(true);
     setSampleIndex(-1);
     setInsertIndex(idx);
     setSampleFocusField(undefined);
@@ -419,6 +436,7 @@ export default function App() {
       updateEditing({ samples });
     }
     setSampleDialogOpen(false);
+    setEditingSampleIsNew(false);
   };
 
   const deleteSample = (idx: number) => {
@@ -435,12 +453,65 @@ export default function App() {
     setSnack({ msg: `已批量添加 ${added.length} 条土样`, sev: 'success' });
   };
 
-  // ---------- 删除记录 ----------
+  // ---------- 删除记录（含留档照片） ----------
+  /** 统计这些土样 id 中已留档照片的张数；IndexedDB 不可用时按 0 处理，不阻断删除 */
+  const countPhotosForSampleIds = async (sampleIds: string[]): Promise<number> => {
+    if (sampleIds.length === 0) return 0;
+    try {
+      const stored = await listSamplePhotoIds();
+      const wanted = new Set(sampleIds);
+      return stored.filter((id) => wanted.has(id)).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  /** 按样本 id 清理照片；失败只返回状态，绝不阻断记录删除 */
+  const removePhotos = async (sampleIds: string[]): Promise<boolean> => {
+    if (sampleIds.length === 0) return true;
+    try {
+      await deleteSamplePhotos(sampleIds);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  /** 打开单孔删除确认框时异步算照片数 */
+  const openDeleteConfirm = (rec: SoilRecord) => {
+    const ids = (rec.samples ?? []).map((s) => s.id);
+    setDeleteRecord(rec);
+    setDeleteWithPhotos(true);
+    setDeletePhotoCount(0);
+    void countPhotosForSampleIds(ids).then(setDeletePhotoCount);
+  };
+
+  /** 打开批量删除确认框（selected=选中，all=全部）时异步算照片数 */
+  const openBatchDeleteConfirm = (kind: 'selected' | 'all') => {
+    const targets = kind === 'all' ? records : records.filter((r) => selected.includes(r.id));
+    const ids = targets.flatMap((r) => (r.samples ?? []).map((s) => s.id));
+    setBatchPhotoIds(ids);
+    setBatchWithPhotos(true);
+    setBatchPhotoCount(0);
+    setBatchConfirm(kind);
+    void countPhotosForSampleIds(ids).then(setBatchPhotoCount);
+  };
+
   const handleDeleteRecord = async () => {
     if (!deleteRecord) return;
+    const sampleIds = (deleteRecord.samples ?? []).map((s) => s.id);
+    const withPhotos = deleteWithPhotos && deletePhotoCount > 0;
     await persist(records.filter((r) => r.id !== deleteRecord.id));
     setDeleteRecord(null);
-    setSnack({ msg: '记录已删除', sev: 'info' });
+    const ok = withPhotos ? await removePhotos(sampleIds) : true;
+    if (!ok) {
+      setSnack({ msg: '记录已删除，但照片清理失败', sev: 'warning' });
+      return;
+    }
+    setSnack({
+      msg: withPhotos ? `记录已删除，已同步删除 ${deletePhotoCount} 张照片` : '记录已删除',
+      sev: 'info',
+    });
   };
 
   // ---------- 导出（勾选式） ----------
@@ -475,8 +546,22 @@ export default function App() {
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
   const deleteSelected = async () => {
+    const sampleIds = records
+      .filter((r) => selected.includes(r.id))
+      .flatMap((r) => (r.samples ?? []).map((s) => s.id));
+    const withPhotos = batchWithPhotos && batchPhotoCount > 0;
+    const count = selected.length;
     await persist(records.filter((r) => !selected.includes(r.id)));
-    setSnack({ msg: `已删除选中的 ${selected.length} 份记录`, sev: 'info' });
+    setSnack({ msg: `已删除选中的 ${count} 份记录`, sev: 'info' });
+    const ok = withPhotos ? await removePhotos(sampleIds.length ? sampleIds : batchPhotoIds) : true;
+    if (!ok) {
+      setSnack({ msg: `已删除选中的 ${count} 份记录，但照片清理失败`, sev: 'warning' });
+    } else if (withPhotos) {
+      setSnack({
+        msg: `已删除选中的 ${count} 份记录，已同步删除 ${batchPhotoCount} 张照片`,
+        sev: 'info',
+      });
+    }
     setSelected([]);
     setSelectMode(false);
   };
@@ -520,8 +605,19 @@ export default function App() {
   };
 
   const clearAll = async () => {
+    const sampleIds = records.flatMap((r) => (r.samples ?? []).map((s) => s.id));
+    const withPhotos = batchWithPhotos && batchPhotoCount > 0;
     await persist([]);
     setSnack({ msg: '已清空全部记录', sev: 'info' });
+    const ok = withPhotos ? await removePhotos(sampleIds.length ? sampleIds : batchPhotoIds) : true;
+    if (!ok) {
+      setSnack({ msg: '已清空全部记录，但照片清理失败', sev: 'warning' });
+    } else if (withPhotos) {
+      setSnack({
+        msg: `已清空全部记录，已同步删除 ${batchPhotoCount} 张照片`,
+        sev: 'info',
+      });
+    }
     setSelected([]);
     setSelectMode(false);
   };
@@ -731,14 +827,14 @@ export default function App() {
                 color="error"
                 variant="contained"
                 disabled={selected.length === 0}
-                onClick={() => setBatchConfirm('selected')}
+                onClick={() => openBatchDeleteConfirm('selected')}
                 sx={{ flexShrink: 0, minWidth: 0, px: 1 }}
               >
                 删除
               </Button>
               <Button
                 size="small"
-                onClick={() => setBatchConfirm('all')}
+                onClick={() => openBatchDeleteConfirm('all')}
                 sx={{ flexShrink: 0, minWidth: 0, px: 1, color: 'text.secondary', ml: 'auto' }}
               >
                 清空全部
@@ -911,7 +1007,7 @@ export default function App() {
                                 aria-label="删除"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setDeleteRecord(rec);
+                                  openDeleteConfirm(rec);
                                 }}
                               >
                                 <DeleteIcon />
@@ -1280,6 +1376,7 @@ export default function App() {
           onClose={() => {
             setSampleDialogOpen(false);
             setInsertIndex(null);
+            setEditingSampleIsNew(false);
           }}
           customTestItems={editing.customTestItems ?? []}
           onAddCustomTestItem={(name) => {
@@ -1291,6 +1388,8 @@ export default function App() {
             updateEditing({ customTestItems: (editing.customTestItems ?? []).filter((x) => x !== name) })
           }
           testColumns={recordTestColumns(editing)}
+          projectCode={editing.engineering?.projectCode ?? ''}
+          isNewSample={editingSampleIsNew}
         />
 
         <BatchCheckDialog
@@ -1362,7 +1461,25 @@ export default function App() {
 
       <Dialog open={!!deleteRecord} onClose={() => setDeleteRecord(null)}>
         <DialogTitle>删除记录</DialogTitle>
-        <DialogContent>确定删除「{deleteRecord?.name}」吗？此操作不可撤销。</DialogContent>
+        <DialogContent>
+          <div>确定删除「{deleteRecord?.name}」吗？此操作不可撤销。</div>
+          {deletePhotoCount > 0 && (
+            <Box sx={{ mt: 1.5 }}>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={deleteWithPhotos}
+                    onChange={(e) => setDeleteWithPhotos(e.target.checked)}
+                  />
+                }
+                label={`同步删除该孔的 ${deletePhotoCount} 张留档照片`}
+              />
+              <Typography variant="caption" color="text.secondary" display="block">
+                照片仅保存在本机浏览器内部，删除记录不会自动清理；不勾选则保留。
+              </Typography>
+            </Box>
+          )}
+        </DialogContent>
         <DialogActions>
           <Button onClick={() => setDeleteRecord(null)}>取消</Button>
           <Button color="error" onClick={handleDeleteRecord}>
@@ -1374,9 +1491,27 @@ export default function App() {
       <Dialog open={!!batchConfirm} onClose={() => setBatchConfirm(null)}>
         <DialogTitle>确认删除</DialogTitle>
         <DialogContent>
-          {batchConfirm === 'all'
-            ? '确定清空全部记录吗？此操作不可撤销。'
-            : `确定删除选中的 ${selected.length} 份记录吗？此操作不可撤销。`}
+          <div>
+            {batchConfirm === 'all'
+              ? '确定清空全部记录吗？此操作不可撤销。'
+              : `确定删除选中的 ${selected.length} 份记录吗？此操作不可撤销。`}
+          </div>
+          {batchPhotoCount > 0 && (
+            <Box sx={{ mt: 1.5 }}>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={batchWithPhotos}
+                    onChange={(e) => setBatchWithPhotos(e.target.checked)}
+                  />
+                }
+                label={`同步删除选中的 ${batchPhotoCount} 张留档照片`}
+              />
+              <Typography variant="caption" color="text.secondary" display="block">
+                照片仅保存在本机浏览器内部，删除记录不会自动清理；不勾选则保留。
+              </Typography>
+            </Box>
+          )}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setBatchConfirm(null)}>取消</Button>
