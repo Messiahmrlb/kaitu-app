@@ -23,7 +23,8 @@ import { alpha } from '@mui/material/styles';
 
 interface Props {
   open: boolean;
-  mode: 'pdf' | 'xlsx' | 'docx';
+  /** photos = 导出土样照片（系统分享转发，与开土日期无关） */
+  mode: 'pdf' | 'xlsx' | 'docx' | 'photos';
   records: SoilRecord[];
   onClose: () => void;
   /** 导出回传：selected 为勾选记录；openDateOverride 仅 PDF / Word 模式使用（可选日期覆盖） */
@@ -42,7 +43,8 @@ function holeLabel(record: SoilRecord): string {
  * - 支持全选 / 半选 / 全不选，列表整行可点；
  * - PDF 勾选 ≥2 个孔时由 exportRecordsPdf 自动启用「多孔合并同页」，
  *   单孔保持旧格式（土号不带孔号前缀），对话框内不再需要勾选开关；
- * - Word 多孔合并为一个文件，xlsx 按字母孔号前缀分组合并，说明文案随 mode 切换。
+ * - Word 多孔合并为一个文件，xlsx 按字母孔号前缀分组合并，说明文案随 mode 切换；
+ * - photos（导出土样照片）：与日期无关，隐藏日期覆盖输入框，仅勾选孔后整包分享。
  */
 export default function ExportSelectDialog({ open, mode, records, onClose, onExport }: Props) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -100,19 +102,32 @@ export default function ExportSelectDialog({ open, mode, records, onClose, onExp
     if (exporting || selectedCount === 0) return;
     setExporting(true);
     try {
-      await onExport(selected, mode === 'xlsx' ? '' : dateOverride.trim());
+      // photos 模式与日期无关，不传日期覆盖
+      await onExport(
+        selected,
+        mode === 'xlsx' || mode === 'photos' ? '' : dateOverride.trim(),
+      );
     } finally {
       setExporting(false);
     }
   };
 
-  const title = mode === 'pdf' ? '导出 PDF' : mode === 'docx' ? '导出 Word' : '导出电子表格';
+  const title =
+    mode === 'pdf'
+      ? '导出 PDF'
+      : mode === 'docx'
+        ? '导出 Word'
+        : mode === 'photos'
+          ? '导出土样照片'
+          : '导出电子表格';
   const hint =
     mode === 'pdf'
       ? '多个孔会合并为一个 PDF；单个孔命名为「日期_孔号.pdf」'
       : mode === 'docx'
         ? '多个孔会合并为一个 Word 文件；单个孔命名为「日期_孔号.docx」，可在 Word/WPS 中编辑'
-        : '同字母孔号前缀的孔合并为一张表（土号自动补孔号），请允许多个文件下载';
+        : mode === 'photos'
+          ? '所选孔的全部留档照片将打包为 zip 下载，文件名保留 工程号_土号；可用微信以文件形式转发'
+          : '同字母孔号前缀的孔合并为一张表（土号自动补孔号），请允许多个文件下载';
 
   return (
     <Dialog
@@ -249,7 +264,9 @@ export default function ExportSelectDialog({ open, mode, records, onClose, onExp
           </>
         )}
 
-        {mode !== 'xlsx' && totalCount > 0 && (
+        {/* photos 模式与日期无关，不显示导出选项 / 日期覆盖输入框；
+            xlsx 也没有日期覆盖（既有行为）。既有 pdf/docx 模式逐字不变 */}
+        {mode !== 'xlsx' && mode !== 'photos' && totalCount > 0 && (
           <Box sx={{ mt: 1.5 }}>
             <Typography
               variant="caption"

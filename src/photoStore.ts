@@ -33,21 +33,34 @@ const JPEG_QUALITY = 0.82;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+/** 文件名 stem 清洗：非法字符替换为下划线、连续下划线折叠、两端下划线去掉 */
+function cleanNameStem(stem: string): string {
+  return stem.replace(ILLEGAL_NAME_CHARS, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+/**
+ * 清洗一条完整照片文件名（导出侧防线，2026-11-04 QA 缺口修复）：
+ * 去非法字符（Windows/Android/iOS 通用规避集）、折叠下划线、去首尾下划线；
+ * 清洗后 stem 为空时回退 photo；扩展名原样保留（清洗只作用于不含扩展名的 stem）。
+ * 保存路径（photoFileName）与导出路径（photoExport 打包前）共用同一实现，
+ * 避免「保存时清洗了、导出时又出现脏名」的两份口径。
+ */
+export function sanitizePhotoName(name: string): string {
+  const raw = String(name ?? '').trim();
+  const dot = raw.lastIndexOf('.');
+  const stem = dot > 0 ? raw.slice(0, dot) : raw;
+  const ext = dot > 0 ? raw.slice(dot) : '';
+  return `${cleanNameStem(stem) || 'photo'}${ext}`;
+}
+
 /**
  * 生成照片文件名：工程号_土号.jpg；工程号为空则只有土号.jpg。
- * 纯函数，便于单测。非法字符替换为下划线、连续下划线折叠、两端下划线去掉；
- * 全部为空时回退 photo.jpg。
+ * 纯函数，便于单测。逐段 trim 后经 {@link cleanNameStem} 清洗（与
+ * {@link sanitizePhotoName} 同一规则集）；全部为空时回退 photo.jpg。
  */
 export function photoFileName(projectCode: string, soilNumber: string): string {
-  const sanitize = (raw: string): string =>
-    (raw ?? '')
-      .trim()
-      .replace(ILLEGAL_NAME_CHARS, '_')
-      .replace(/_+/g, '_')
-      .replace(/^_+|_+$/g, '');
-
-  const code = sanitize(projectCode);
-  const soil = sanitize(soilNumber);
+  const code = cleanNameStem((projectCode ?? '').trim());
+  const soil = cleanNameStem((soilNumber ?? '').trim());
   const stem = [code, soil].filter((part) => part.length > 0).join('_');
   return `${stem || 'photo'}.jpg`;
 }
@@ -136,6 +149,43 @@ export async function getSamplePhoto(sampleId: string): Promise<PhotoEntry | nul
   const request = tx.objectStore(STORE_NAME).get(sampleId) as IDBRequest<PhotoEntry | undefined>;
   const [entry] = await Promise.all([requestResult(request), transactionDone(tx)]);
   return entry ?? null;
+}
+
+/** 一条土样照片及其所属土样 id（批量读取结果项） */
+export interface SamplePhotoWithId {
+  /** 土样 id（即照片存储 key） */
+  id: string;
+  /** 照片内容（存在时才有此项） */
+  entry: PhotoEntry;
+}
+
+/**
+ * 在一个只读事务里按 sampleIds 批量读取照片（照片导出用）。
+ * - 不存在照片的 id 直接忽略（孤儿 id / 未拍照土样都不报错）；
+ * - 结果按传入顺序返回，便于调用方做同名文件去重；
+ * - 单事务批量 get：几十上百张照片也只有一次索引库往返。
+ */
+export async function getSamplePhotos(
+  sampleIds: string[],
+): Promise<SamplePhotoWithId[]> {
+  const ids = Array.from(new Set(sampleIds.filter((id) => !!id)));
+  if (ids.length === 0) return [];
+  const db = await openPhotoDb();
+  const tx = db.transaction(STORE_NAME, 'readonly');
+  const store = tx.objectStore(STORE_NAME);
+  const requests = ids.map(
+    (id) => ({ id, request: store.get(id) as IDBRequest<PhotoEntry | undefined> }),
+  );
+  const [results] = await Promise.all([
+    Promise.all(requests.map(({ request }) => requestResult(request))),
+    transactionDone(tx),
+  ]);
+  const out: SamplePhotoWithId[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const entry = results[i];
+    if (entry) out.push({ id: ids[i], entry });
+  }
+  return out;
 }
 
 /** 删除一条土样的照片 */

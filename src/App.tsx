@@ -65,6 +65,7 @@ import InboxIcon from '@mui/icons-material/Inbox';
 import PlaylistAddIcon from '@mui/icons-material/PlaylistAdd';
 import SettingsIcon from '@mui/icons-material/Settings';
 import CloseIcon from '@mui/icons-material/Close';
+import PhotoLibraryIcon from '@mui/icons-material/PhotoLibrary';
 import Checkbox from '@mui/material/Checkbox';
 import { SoilRecord, SoilSample, RecordMode, EngineeringInfo } from './types';
 import { MODE_LABELS, siltySandSymbol, recordTestColumns } from './constants';
@@ -93,6 +94,7 @@ import {
 } from './utils';
 import { exportRecordsXlsx } from './xlsxExport';
 import { exportRecordsDocx } from './docxExport';
+import { exportSamplePhotos } from './photoExport';
 import { RADIUS } from './theme';
 import { exportRecordsPdf } from './pdfExport';
 import {
@@ -136,9 +138,10 @@ export default function App() {
 
   // 导入 / 导出下拉菜单（锚点即顶部按钮）
   const [exportMenuAnchor, setExportMenuAnchor] = useState<HTMLElement | null>(null);
-  // 勾选式导出对话框（pdf/docx = 多孔合并一个文件；xlsx = 按孔号前缀分组多个文件）
+  // 勾选式导出对话框（pdf/docx = 多孔合并一个文件；xlsx = 按孔号前缀分组多个文件；
+  // photos = 所选孔的留档照片打包 zip 下载/分享）
   const [exportOpen, setExportOpen] = useState(false);
-  const [exportMode, setExportMode] = useState<'pdf' | 'xlsx' | 'docx'>('pdf');
+  const [exportMode, setExportMode] = useState<'pdf' | 'xlsx' | 'docx' | 'photos'>('pdf');
 
   // CMA 页眉设置（PDF 版本行 / 文件编号）：全局持久化，不跟随单条记录
   const [cmaHeader, setCmaHeader] = useState<CmaHeaderSettings>(CMA_DEFAULT);
@@ -561,9 +564,11 @@ export default function App() {
   // ---------- 导出（勾选式） ----------
   /**
    * 导出勾选的记录：
-   * - pdf  → 多孔合并为一个 PDF（≥2 孔自动启用「多孔合并同页」，单孔保持旧格式）；
-   * - docx → 多孔合并为一个 Word（模板手术，可在 Word/WPS 编辑）；
-   * - xlsx → 按字母孔号前缀分组，每组一个文件（连续下载）。
+   * - pdf    → 多孔合并为一个 PDF（≥2 孔自动启用「多孔合并同页」，单孔保持旧格式）；
+   * - docx   → 多孔合并为一个 Word（模板手术，可在 Word/WPS 编辑）；
+   * - xlsx   → 按字母孔号前缀分组，每组一个文件（连续下载）；
+   * - photos → 所选孔的全部留档照片打包 zip（文件名保留工程号_土号，微信可
+   *            以文件形式转发）；原生端写入文档目录后系统分享该 zip。
    * 导出结束后由对话框关闭自身，结果统一用 Snackbar 提示。
    */
   const handleExportSelected = async (
@@ -572,12 +577,17 @@ export default function App() {
   ): Promise<void> => {
     try {
       const res =
-        exportMode === 'pdf'
-          ? await exportRecordsPdf(selected, cmaHeader, openDateOverride)
-          : exportMode === 'docx'
-            ? await exportRecordsDocx(selected, openDateOverride, cmaHeader)
-            : await exportRecordsXlsx(selected);
-      setSnack({ msg: res.message, sev: res.success ? 'success' : 'error' });
+        exportMode === 'photos'
+          ? await exportSamplePhotos(selected)
+          : exportMode === 'pdf'
+            ? await exportRecordsPdf(selected, cmaHeader, openDateOverride)
+            : exportMode === 'docx'
+              ? await exportRecordsDocx(selected, openDateOverride, cmaHeader)
+              : await exportRecordsXlsx(selected);
+      // photos 模式与日期无关，不传日期覆盖；导出结束统一 snack 提示
+      if (res.message) {
+        setSnack({ msg: res.message, sev: res.success ? 'success' : 'error' });
+      }
     } catch (e: any) {
       setSnack({ msg: '导出失败：' + (e?.message ?? String(e)), sev: 'error' });
     } finally {
@@ -785,6 +795,19 @@ export default function App() {
                   <TableChartIcon fontSize="small" />
                 </ListItemIcon>
                 导出电子表格…
+              </MenuItem>
+              {/* 照片导出：勾选孔后打包 zip 下载（文件名保留工程号_土号，微信可转发），与日期无关 */}
+              <MenuItem
+                onClick={() => {
+                  setExportMenuAnchor(null);
+                  setExportMode('photos');
+                  setExportOpen(true);
+                }}
+              >
+                <ListItemIcon>
+                  <PhotoLibraryIcon fontSize="small" />
+                </ListItemIcon>
+                导出土样照片…
               </MenuItem>
             </Menu>
             <IconButton
