@@ -173,6 +173,19 @@ async function compressPhoto(file) {
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(rawWidth * scale));
     canvas.height = Math.max(1, Math.round(rawHeight * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("\u65E0\u6CD5\u521B\u5EFA\u753B\u5E03\u4E0A\u4E0B\u6587");
+    }
+    try {
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    } catch (e) {
+      throw new Error("\u7ED8\u5236\u7167\u7247\u5230\u753B\u5E03\u5931\u8D25\uFF1A" + (e?.message ?? String(e)));
+    }
+    try {
+      ctx.getImageData(0, 0, 1, 1);
+    } catch {
+    }
     const blob = await new Promise((resolve, reject) => {
       canvas.toBlob(
         (result) => {

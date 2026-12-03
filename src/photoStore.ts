@@ -215,6 +215,28 @@ export async function compressPhoto(file: File | Blob): Promise<Blob> {
     canvas.width = Math.max(1, Math.round(rawWidth * scale));
     canvas.height = Math.max(1, Math.round(rawHeight * scale));
 
+    // 关键修复：必须把源图真正绘制到画布上。空 canvas 直接 toBlob 会得到全黑 JPEG，
+    // 这正是「留档流程正常但查看全是黑图」的根因。
+    // source 可能是 ImageBitmap 或 Image 回退对象，两者都是合法的 drawImage 源。
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('无法创建画布上下文');
+    }
+    try {
+      ctx.drawImage(source as CanvasImageSource, 0, 0, canvas.width, canvas.height);
+    } catch (e: any) {
+      throw new Error('绘制照片到画布失败：' + (e?.message ?? String(e)));
+    }
+
+    // 轻量「绘制成功」校验：确认画布上下文可正常读回像素。
+    // 不对像素颜色做断言——极暗照片本就接近全黑，不能误判为失败；
+    // 真正的「非黑」由端到端像素探针验证（qa_harness/_emit/probe_photo_pixels.mjs）。
+    try {
+      ctx.getImageData(0, 0, 1, 1);
+    } catch {
+      // 读回失败（如画布被污染/上下文异常）不在此处阻断，仍交给 toBlob 结果兜底判定。
+    }
+
     const blob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
         (result) => {

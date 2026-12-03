@@ -173,6 +173,7 @@ async function main() {
 
   console.log('--- compressPhoto（canvas 桩） ---');
   let canvasLog = null;
+  let drawImageLog = null;
   let bitmapWidth = 3200;
   let bitmapHeight = 1500;
   let failBitmap = false;
@@ -190,7 +191,19 @@ async function main() {
       return {
         width: 0,
         height: 0,
-        getContext: () => ({}),
+        getContext(kind) {
+          if (kind !== '2d') throw new Error('unexpected context ' + kind);
+          return {
+            // 记录 drawImage 调用：这是「空画布静默转黑」Bug 的直接回归断言点
+            drawImage(src, dx, dy, dw, dh) {
+              drawImageLog = { dx, dy, dw, dh, srcWidth: src.width, srcHeight: src.height };
+            },
+            // 轻量读回校验：返回非全透明像素，模拟「绘制成功」
+            getImageData() {
+              return { data: new Uint8ClampedArray([220, 30, 30, 255]) };
+            },
+          };
+        },
         toBlob(cb, type, quality) {
           canvasLog = { width: this.width, height: this.height, type, quality };
           cb(new Blob(['compressed'], { type: 'image/jpeg' }));
@@ -203,11 +216,21 @@ async function main() {
   check('压缩后 mime', compressed.type, 'image/jpeg');
   check('最大边缩到 1600', [canvasLog.width, canvasLog.height], [1600, 750]);
   check('输出 quality', canvasLog.quality, 0.82);
+  // 核心回归断言：修复前从不调用 drawImage → 空 canvas 直接 toBlob 得到全黑 JPEG
+  check(
+    'drawImage 把源图绘制到目标画布',
+    drawImageLog && {
+      dx: drawImageLog.dx, dy: drawImageLog.dy, dw: drawImageLog.dw, dh: drawImageLog.dh,
+      srcWidth: drawImageLog.srcWidth, srcHeight: drawImageLog.srcHeight,
+    },
+    { dx: 0, dy: 0, dw: 1600, dh: 750, srcWidth: 3200, srcHeight: 1500 },
+  );
 
   bitmapWidth = 400;
   bitmapHeight = 300;
   await photo.compressPhoto(blob);
   check('短边不放大', [canvasLog.width, canvasLog.height], [400, 300]);
+  check('短边不放大时 drawImage 尺寸一致', { dw: drawImageLog?.dw, dh: drawImageLog?.dh }, { dw: 400, dh: 300 });
 
   bitmapWidth = 3200;
   bitmapHeight = 1500;
@@ -236,6 +259,28 @@ async function main() {
     emptyErrored = /照片内容为空/.test(e.message);
   }
   check('空照片抛错', emptyErrored, true);
+
+  // Image 回退成功路径：也必须真正 drawImage（两条解码路径都覆盖）
+  // failBitmap 保持 true，令 createImageBitmap 抛错，强制走 Image + objectURL 回退
+  drawImageLog = null;
+  global.Image = class {
+    constructor() {
+      this.naturalWidth = 1800;
+      this.naturalHeight = 900;
+      this.width = 1800;
+      this.height = 900;
+    }
+    set src(_v) {
+      queueMicrotask(() => this.onload && this.onload());
+    }
+  };
+  const fallbackCompressed = await photo.compressPhoto(blob);
+  check('Image 回退路径压缩成功', fallbackCompressed.type === 'image/jpeg', true);
+  check(
+    'Image 回退路径同样调用 drawImage',
+    drawImageLog && { dw: drawImageLog.dw, dh: drawImageLog.dh, srcWidth: drawImageLog.srcWidth, srcHeight: drawImageLog.srcHeight },
+    { dw: 1600, dh: 800, srcWidth: 1800, srcHeight: 900 },
+  );
 
   console.log(`\nphotoStore 测试：${pass} 通过 / ${fail} 失败`);
   process.exit(fail === 0 ? 0 : 1);
