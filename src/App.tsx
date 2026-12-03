@@ -95,10 +95,16 @@ import { exportRecordsXlsx } from './xlsxExport';
 import { exportRecordsDocx } from './docxExport';
 import { RADIUS } from './theme';
 import { exportRecordsPdf } from './pdfExport';
-import { deleteSamplePhotos, listSamplePhotoIds } from './photoStore';
+import {
+  deleteSamplePhoto,
+  deleteSamplePhotos,
+  getSamplePhoto,
+  listSamplePhotoIds,
+} from './photoStore';
 import EngineeringInfoForm from './components/EngineeringInfoForm';
 import SampleDialog from './components/SampleDialog';
 import type { SampleFocusField } from './components/SampleDialog';
+import SamplePhotoButton from './components/SamplePhotoButton';
 import ModeSelectDialog from './components/ModeSelectDialog';
 import BatchCheckDialog from './components/BatchCheckDialog';
 import ImportDeliveryDialog from './components/ImportDeliveryDialog';
@@ -160,6 +166,12 @@ export default function App() {
     sev: 'info',
   });
   const [deleteRecord, setDeleteRecord] = useState<SoilRecord | null>(null);
+  // 土样卡片红删除的二次确认：锁住当时的 idx/土样，避免确认时列表已变化
+  const [deleteSampleTarget, setDeleteSampleTarget] = useState<{ idx: number; sample: SoilSample } | null>(
+    null,
+  );
+  const [deleteSamplePhotoCount, setDeleteSamplePhotoCount] = useState(0);
+  const [deleteSampleWithPhotos, setDeleteSampleWithPhotos] = useState(true);
   // 删除确认框里的「同步删除留档照片」统计与勾选状态
   const [deletePhotoCount, setDeletePhotoCount] = useState(0);
   const [deleteWithPhotos, setDeleteWithPhotos] = useState(true);
@@ -327,6 +339,10 @@ export default function App() {
   const hardwareBackRef = useRef<() => void>(() => {});
   useEffect(() => {
     hardwareBackRef.current = () => {
+      if (deleteSampleTarget) {
+        setDeleteSampleTarget(null);
+        return;
+      }
       if (deleteRecord) {
         setDeleteRecord(null);
         return;
@@ -439,9 +455,37 @@ export default function App() {
     setEditingSampleIsNew(false);
   };
 
-  const deleteSample = (idx: number) => {
+  /** 点红删除只打开确认框，不再一点就删；异步读取该土样是否有留档照片 */
+  const openDeleteSampleConfirm = (idx: number) => {
     if (!editing) return;
+    const sample = editing.samples[idx];
+    if (!sample) return;
+    setDeleteSampleTarget({ idx, sample });
+    setDeleteSampleWithPhotos(true);
+    setDeleteSamplePhotoCount(0);
+    void getSamplePhoto(sample.id)
+      .then((entry) => setDeleteSamplePhotoCount(entry ? 1 : 0))
+      .catch(() => setDeleteSamplePhotoCount(0));
+  };
+
+  /** 确认删除土样：移除该条（不重排土号）；勾选时同步删照片，失败只提示不阻断 */
+  const handleDeleteSample = async () => {
+    if (!editing || !deleteSampleTarget) return;
+    const { idx, sample } = deleteSampleTarget;
+    const syncPhotos = deleteSampleWithPhotos && deleteSamplePhotoCount > 0;
     updateEditing({ samples: editing.samples.filter((_, i) => i !== idx) });
+    setDeleteSampleTarget(null);
+    setDeleteSamplePhotoCount(0);
+    if (syncPhotos) {
+      try {
+        await deleteSamplePhoto(sample.id);
+        setSnack({ msg: `土样已删除，已同步删除 ${deleteSamplePhotoCount} 张照片`, sev: 'success' });
+      } catch {
+        setSnack({ msg: '土样已删除，但照片清理失败', sev: 'warning' });
+      }
+    } else {
+      setSnack({ msg: '土样已删除', sev: 'success' });
+    }
   };
 
   /** 批量添加 N 条土样，土号按孔号前缀自动编号（见 utils.newSamplesBatch） */
@@ -1204,7 +1248,16 @@ export default function App() {
                       alignItems: 'center',
                     }}
                   >
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                    <Box
+                      sx={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 1,
+                        flexWrap: 'wrap',
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
                       <Typography
                         fontWeight={700}
                         sx={isDisturb ? { color: 'error.main' } : undefined}
@@ -1228,24 +1281,36 @@ export default function App() {
                           />
                         )}
                     </Box>
-                    <Box>
+                    {/* 图标区固定不收缩：插入 → 相机 → 编辑 → 红删除；相机不紧挨红删除，降低误触 */}
+                    <Box sx={{ display: 'flex', alignItems: 'center', flexShrink: 0 }}>
                       <IconButton
-                        size="small"
                         aria-label="在此前插入土样"
                         onClick={() => openInsertSample(idx)}
+                        sx={{ p: 1, width: 40, height: 40 }}
                       >
-                        <PlaylistAddIcon fontSize="small" />
+                        <PlaylistAddIcon sx={{ fontSize: 20 }} />
                       </IconButton>
-                      <IconButton size="small" aria-label="编辑" onClick={() => openEditSample(idx)}>
-                        <EditIcon fontSize="small" />
+                      <SamplePhotoButton
+                        sampleId={s.id}
+                        soilNumber={s.soilNumber ?? ''}
+                        projectCode={editing.engineering?.projectCode ?? ''}
+                        inputAriaLabel="拍摄或选择卡片土样照片"
+                        onMessage={(msg, sev) => setSnack({ msg, sev })}
+                      />
+                      <IconButton
+                        aria-label="编辑"
+                        onClick={() => openEditSample(idx)}
+                        sx={{ p: 1, width: 40, height: 40 }}
+                      >
+                        <EditIcon sx={{ fontSize: 20 }} />
                       </IconButton>
                       <IconButton
-                        size="small"
                         color="error"
                         aria-label="删除"
-                        onClick={() => deleteSample(idx)}
+                        onClick={() => openDeleteSampleConfirm(idx)}
+                        sx={{ p: 1, width: 40, height: 40 }}
                       >
-                        <DeleteIcon fontSize="small" />
+                        <DeleteIcon sx={{ fontSize: 20 }} />
                       </IconButton>
                     </Box>
                   </Box>
@@ -1458,6 +1523,41 @@ export default function App() {
           }
         }}
       />
+
+      {/* 土样卡片红删除：二次确认，可选同步删除该土样的留档照片 */}
+      <Dialog
+        open={!!deleteSampleTarget}
+        onClose={() => setDeleteSampleTarget(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>删除土样</DialogTitle>
+        <DialogContent>
+          <div>确定删除土样 {deleteSampleTarget?.sample.soilNumber || '(未填)'} 吗？此操作不可撤销。</div>
+          {deleteSamplePhotoCount > 0 && (
+            <Box sx={{ mt: 1.5 }}>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={deleteSampleWithPhotos}
+                    onChange={(e) => setDeleteSampleWithPhotos(e.target.checked)}
+                  />
+                }
+                label={`同步删除该土样的 ${deleteSamplePhotoCount} 张留档照片`}
+              />
+              <Typography variant="caption" color="text.secondary" display="block">
+                照片仅保存在本机浏览器内部，不勾选则保留。
+              </Typography>
+            </Box>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setDeleteSampleTarget(null)}>取消</Button>
+          <Button color="error" onClick={() => void handleDeleteSample()}>
+            删除
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       <Dialog open={!!deleteRecord} onClose={() => setDeleteRecord(null)}>
         <DialogTitle>删除记录</DialogTitle>
