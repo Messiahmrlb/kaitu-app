@@ -24,9 +24,11 @@ __export(photoStore_exports, {
   deleteSamplePhoto: () => deleteSamplePhoto,
   deleteSamplePhotos: () => deleteSamplePhotos,
   getSamplePhoto: () => getSamplePhoto,
+  getSamplePhotos: () => getSamplePhotos,
   listSamplePhotoIds: () => listSamplePhotoIds,
   openPhotoDb: () => openPhotoDb,
   photoFileName: () => photoFileName,
+  sanitizePhotoName: () => sanitizePhotoName,
   saveSamplePhoto: () => saveSamplePhoto
 });
 module.exports = __toCommonJS(photoStore_exports);
@@ -37,10 +39,19 @@ var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|]/g;
 var MAX_EDGE = 1600;
 var JPEG_QUALITY = 0.82;
 var dbPromise = null;
+function cleanNameStem(stem) {
+  return stem.replace(ILLEGAL_NAME_CHARS, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
+}
+function sanitizePhotoName(name) {
+  const raw = String(name ?? "").trim();
+  const dot = raw.lastIndexOf(".");
+  const stem = dot > 0 ? raw.slice(0, dot) : raw;
+  const ext = dot > 0 ? raw.slice(dot) : "";
+  return `${cleanNameStem(stem) || "photo"}${ext}`;
+}
 function photoFileName(projectCode, soilNumber) {
-  const sanitize = (raw) => (raw ?? "").trim().replace(ILLEGAL_NAME_CHARS, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
-  const code = sanitize(projectCode);
-  const soil = sanitize(soilNumber);
+  const code = cleanNameStem((projectCode ?? "").trim());
+  const soil = cleanNameStem((soilNumber ?? "").trim());
   const stem = [code, soil].filter((part) => part.length > 0).join("_");
   return `${stem || "photo"}.jpg`;
 }
@@ -110,6 +121,26 @@ async function getSamplePhoto(sampleId) {
   const request = tx.objectStore(STORE_NAME).get(sampleId);
   const [entry] = await Promise.all([requestResult(request), transactionDone(tx)]);
   return entry ?? null;
+}
+async function getSamplePhotos(sampleIds) {
+  const ids = Array.from(new Set(sampleIds.filter((id) => !!id)));
+  if (ids.length === 0) return [];
+  const db = await openPhotoDb();
+  const tx = db.transaction(STORE_NAME, "readonly");
+  const store = tx.objectStore(STORE_NAME);
+  const requests = ids.map(
+    (id) => ({ id, request: store.get(id) })
+  );
+  const [results] = await Promise.all([
+    Promise.all(requests.map(({ request }) => requestResult(request))),
+    transactionDone(tx)
+  ]);
+  const out = [];
+  for (let i = 0; i < ids.length; i++) {
+    const entry = results[i];
+    if (entry) out.push({ id: ids[i], entry });
+  }
+  return out;
 }
 async function deleteSamplePhoto(sampleId) {
   const db = await openPhotoDb();
@@ -218,8 +249,10 @@ async function compressPhoto(file) {
   deleteSamplePhoto,
   deleteSamplePhotos,
   getSamplePhoto,
+  getSamplePhotos,
   listSamplePhotoIds,
   openPhotoDb,
   photoFileName,
+  sanitizePhotoName,
   saveSamplePhoto
 });
